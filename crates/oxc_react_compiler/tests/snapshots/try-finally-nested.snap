@@ -1,0 +1,170 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/try-finally-nested.js
+---
+import { c as _c } from "react/compiler-runtime";
+function run(kind, log) {
+	const $ = _c(3);
+	let t0;
+	if ($[0] !== kind || $[1] !== log) {
+		t0 = Symbol.for("react.early_return_sentinel");
+		bb0: for (const item of ["a", "b"]) {
+			let t1 = 0;
+			let t2;
+			let t3;
+			bb1: {
+				try {
+					let t5 = 0;
+					let t6;
+					let t7;
+					bb2: {
+						try {
+							log.push(item);
+							if (kind === "return") {
+								t7 = item;
+								t5 = 2;
+								break bb2;
+							}
+							if (kind === "throw") {
+								t6 = item;
+								t5 = 1;
+								break bb2;
+							}
+							if (kind === "continue") {
+								t5 = 3;
+								break bb2;
+							}
+							if (kind === "break") {
+								t5 = 4;
+								break bb2;
+							}
+						} catch (t8) {
+							t6 = t8;
+							t5 = 1;
+						}
+					}
+					log.push("inner");
+					if (t5 === 1) {
+						t2 = t6;
+						t1 = 1;
+						break bb1;
+					}
+					if (t5 === 2) {
+						t3 = t7;
+						t1 = 2;
+						break bb1;
+					}
+					if (t5 === 3) {
+						t1 = 3;
+						break bb1;
+					}
+					if (t5 === 4) {
+						t1 = 4;
+						break bb1;
+					}
+					log.push("between");
+				} catch (t4) {
+					t2 = t4;
+					t1 = 1;
+				}
+			}
+			log.push("outer");
+			let t4 = 0;
+			let t5;
+			try {
+				log.push("cleanup");
+			} catch (t6) {
+				t5 = t6;
+				t4 = 1;
+			}
+			log.push("cleanup finally");
+			if (t4 === 1) {
+				throw t5;
+			}
+			if (t1 === 1) {
+				throw t2;
+			}
+			if (t1 === 2) {
+				t0 = t3;
+				break bb0;
+			}
+			if (t1 === 3) {
+				continue;
+			}
+			if (t1 === 4) {
+				break;
+			}
+			log.push("after");
+		}
+		$[0] = kind;
+		$[1] = log;
+		$[2] = t0;
+	} else {
+		t0 = $[2];
+	}
+	if (t0 !== Symbol.for("react.early_return_sentinel")) {
+		return t0;
+	}
+	return "end";
+}
+function capture(kind) {
+	const $ = _c(5);
+	let t0;
+	if ($[0] !== kind) {
+		t0 = Symbol.for("react.early_return_sentinel");
+		bb0: {
+			const log = [];
+			try {
+				t0 = [run(kind, log), ...log].join();
+				break bb0;
+			} catch (t1) {
+				const error = t1;
+				const t2 = "threw " + error;
+				let t3;
+				if ($[2] !== log || $[3] !== t2) {
+					t3 = [t2, ...log];
+					$[2] = log;
+					$[3] = t2;
+					$[4] = t3;
+				} else {
+					t3 = $[4];
+				}
+				t0 = t3.join();
+				break bb0;
+			}
+		}
+		$[0] = kind;
+		$[1] = t0;
+	} else {
+		t0 = $[1];
+	}
+	if (t0 !== Symbol.for("react.early_return_sentinel")) {
+		return t0;
+	}
+}
+function Component(t0) {
+	const $ = _c(2);
+	const { kinds } = t0;
+	let t1;
+	if ($[0] !== kinds) {
+		t1 = kinds.map(_temp);
+		$[0] = kinds;
+		$[1] = t1;
+	} else {
+		t1 = $[1];
+	}
+	return t1;
+}
+function _temp(kind) {
+	return <div key={kind}>{capture(kind)}</div>;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{ kinds: [
+		"normal",
+		"return",
+		"throw",
+		"continue",
+		"break"
+	] }]
+};

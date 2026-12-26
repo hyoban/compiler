@@ -1,0 +1,358 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/repro-try-finally-nested-phis.js
+---
+import { c as _c } from "react/compiler-runtime";
+// Nested `finally` clauses produce phis that reach the same types along many paths.
+// Type inference must not walk each path separately.
+function run(env, list) {
+	const $ = _c(3);
+	let t0;
+	if ($[0] !== env || $[1] !== list) {
+		t0 = Symbol.for("react.early_return_sentinel");
+		bb0: {
+			let a = 0;
+			let b = "b";
+			let t1;
+			let t2;
+			let t3;
+			bb1: {
+				try {
+					bb2: {
+						try {
+							try {
+								env.may(20);
+							} catch (t6) {
+								let t7 = 0;
+								let t8;
+								try {
+									for (let i6 = 0; i6 < 2; i6++) {
+										env.may(24);
+										env.may(25);
+										a = a + 1;
+									}
+									env.log(26, null);
+								} catch (t9) {
+									t8 = t9;
+									t7 = 1;
+								}
+								let t10 = 0;
+								let t11;
+								try {
+									env.may(27);
+								} catch (t12) {
+									t11 = t12;
+									t10 = 1;
+								}
+								b = env.may(32);
+								env.may(33);
+								if (t10 === 1) {
+									t11;
+									break bb2;
+								}
+								list.push(null);
+								if (t7 === 1) {
+									t8;
+									break bb2;
+								}
+							}
+						} catch (t5) {
+							t5;
+						}
+					}
+					let t5;
+					let t6;
+					bb3: {
+						try {
+							t5 = 2;
+							break bb3;
+						} catch (t7) {
+							t6 = t7;
+							t5 = 1;
+						}
+					}
+					list.push(null);
+					if (t5 === 1) {
+						t2 = t6;
+						t1 = 1;
+						break bb1;
+					}
+					if (t5 === 2) {
+						t3 = "k40";
+						t1 = 2;
+						break bb1;
+					}
+					t2 = a + 1;
+					t1 = 1;
+					break bb1;
+				} catch (t4) {
+					t2 = t4;
+					t1 = 1;
+				}
+			}
+			let t4 = 0;
+			let t5;
+			let t6;
+			bb4: {
+				try {
+					try {
+						if (env.t(43)) {
+							for (let i8 = 0; i8 < 2; i8++) {
+								a = a;
+							}
+						}
+						if (env.t(44)) {
+							t6 = undefined;
+							t4 = 2;
+							break bb4;
+						}
+						env.may(45);
+					} catch (t8) {
+						const e46 = t8;
+						env.log(46, String(e46));
+						let t9 = 0;
+						let t10;
+						bb5: {
+							try {
+								let t12 = 0;
+								let t13;
+								try {
+									try {
+										env.may(47);
+										env.log(48, a);
+										env.log(49, b);
+									} catch (t15) {
+										const e50 = t15;
+										env.log(50, String(e50));
+										env.may(51);
+										env.may(52);
+									}
+								} catch (t14) {
+									t13 = t14;
+									t12 = 1;
+								}
+								b = a;
+								a = null;
+								a = env.may(53);
+								if (t12 === 1) {
+									t10 = t13;
+									t9 = 1;
+									break bb5;
+								}
+							} catch (t11) {
+								t10 = t11;
+								t9 = 1;
+							}
+						}
+						if (env.t(54)) {
+							list.push(a);
+							list.push(null);
+						}
+						let t11 = 0;
+						let t12;
+						try {
+							list.push(b);
+							list.push(a);
+						} catch (t13) {
+							t12 = t13;
+							t11 = 1;
+						}
+						list.push(null);
+						env.log(55, null);
+						list.push(null);
+						if (t11 === 1) {
+							t5 = t12;
+							t4 = 1;
+							break bb4;
+						}
+						let t14 = 0;
+						let t15;
+						try {
+							env.may(56);
+							env.may(57);
+						} catch (t16) {
+							t15 = t16;
+							t14 = 1;
+						}
+						env.log(58, b);
+						if (t14 === 1) {
+							t5 = t15;
+							t4 = 1;
+							break bb4;
+						}
+						if (t9 === 1) {
+							t5 = t10;
+							t4 = 1;
+							break bb4;
+						}
+					}
+				} catch (t7) {
+					t5 = t7;
+					t4 = 1;
+				}
+			}
+			if (env.t(59)) {
+				t0 = list;
+				break bb0;
+			}
+			if (t4 === 1) {
+				throw t5;
+			}
+			if (t4 === 2) {
+				t0 = t6;
+				break bb0;
+			}
+			for (let i9 = 0; i9 < 2; i9++) {
+				let t7 = 0;
+				let t8;
+				try {
+					env.log(61, null);
+				} catch (t9) {
+					t8 = t9;
+					t7 = 1;
+				}
+				if (env.t(62)) {
+					t0 = env.may(63);
+					break bb0;
+				}
+				if (env.t(64)) {
+					env.log(65, b);
+				}
+				let t10 = 0;
+				let t11;
+				try {
+					try {
+						a = "k66";
+					} catch (t13) {
+						const e67 = t13;
+						env.log(67, String(e67));
+						list.push(null);
+						b = b + 1;
+					}
+				} catch (t12) {
+					t11 = t12;
+					t10 = 1;
+				}
+				list.push("k66");
+				if (t10 === 1) {
+					throw t11;
+				}
+				if (t7 === 1) {
+					throw t8;
+				}
+			}
+			if (t1 === 1) {
+				throw t2;
+			}
+			if (t1 === 2) {
+				t0 = t3;
+				break bb0;
+			}
+			for (let i10 = 0; i10 < 2; i10++) {
+				if (env.t(102)) {
+					if (env.t(103)) {}
+					let t7 = 0;
+					let t8;
+					try {
+						env.may(105);
+						env.log(106, b);
+						env.log(107, a);
+					} catch (t9) {
+						t8 = t9;
+						t7 = 1;
+					}
+					env.may(108);
+					if (t7 === 1) {
+						throw t8;
+					}
+				} else {
+					let t7 = 0;
+					let t8;
+					try {
+						env.val(109);
+						env.may(110);
+						env.may(111);
+					} catch (t9) {
+						t8 = t9;
+						t7 = 1;
+					}
+					env.log(112, a);
+					if (t7 === 1) {
+						throw t8;
+					}
+				}
+				for (let i11 = 0; i11 < 2; i11++) {
+					for (let i12 = 0; i12 < 2; i12++) {
+						a = env.val(113);
+						env.may(114);
+					}
+					if (env.t(115)) {
+						continue;
+					}
+					throw a;
+				}
+			}
+		}
+		$[0] = env;
+		$[1] = list;
+		$[2] = t0;
+	} else {
+		t0 = $[2];
+	}
+	if (t0 !== Symbol.for("react.early_return_sentinel")) {
+		return t0;
+	}
+}
+function Component() {
+	const $ = _c(4);
+	let log;
+	let result;
+	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+		log = [];
+		const env = {
+			t: _temp,
+			val: _temp2,
+			may: _temp3,
+			log: (...t0) => {
+				const args = t0;
+				log.push(args.join(" "));
+			}
+		};
+		try {
+			result = run(env, log);
+		} catch (t1) {
+			const error = t1;
+			result = "threw " + error;
+		}
+		$[0] = log;
+		$[1] = result;
+	} else {
+		log = $[0];
+		result = $[1];
+	}
+	let t0;
+	if ($[2] !== result) {
+		t0 = [result, ...log];
+		$[2] = result;
+		$[3] = t0;
+	} else {
+		t0 = $[3];
+	}
+	return t0.join("; ");
+}
+function _temp3(id_1) {
+	if (id_1 % 5 === 0) {
+		throw id_1;
+	}
+	return id_1;
+}
+function _temp2(id_0) {
+	return id_0;
+}
+function _temp(id) {
+	return id % 3 === 0;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{}]
+};

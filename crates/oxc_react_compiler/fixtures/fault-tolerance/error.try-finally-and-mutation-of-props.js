@@ -1,16 +1,18 @@
 /**
  * Fault tolerance test: two independent errors should both be reported.
  *
- * Error 1 (BuildHIR): `try/finally` is not supported
+ * Error 1 (BuildHIR): `try/finally` inside of `try/catch` is not supported
  * Error 2 (InferMutationAliasingEffects): Mutation of frozen props
  */
 function Component(props) {
-  // Error: try/finally (Todo from BuildHIR)
+  // Error: try/finally inside of try/catch (Todo from BuildHIR)
   try {
-    doWork();
-  } finally {
-    doCleanup();
-  }
+    try {
+      doWork();
+    } finally {
+      doCleanup();
+    }
+  } catch {}
 
   // Error: mutating frozen props
   props.value = 1;

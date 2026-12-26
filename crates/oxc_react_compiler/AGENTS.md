@@ -57,7 +57,7 @@ Add fixtures only; do not add Rust unit tests or inline linter `Tester` cases.
 - The file gate ports `mayContainReactCode` from `eslint-plugin-react-hooks`
 - Enable `lint_skip_reactive_scope_passes` only when both `react/todo` and `react/invariant` are off
   - Never skip a pass that records Todo or Invariant diagnostics while either rule is enabled
-- Code the compiler cannot compile, such as `try`/`finally`, may still be lowered for lint analysis, as long as the Todo is still recorded
+- Code the compiler cannot compile, such as `throw` inside of `try`/`catch`, may still be lowered for lint analysis, as long as the Todo is still recorded
 - Keep upstream messages, categories, and rule mapping; report each diagnostic once per location
 - Mark Oxlint-only rule options as such, and regenerate the schema with `just linter-schema-json`
 - When changing which files React Compiler rules run on, run `cargo lint-timings`

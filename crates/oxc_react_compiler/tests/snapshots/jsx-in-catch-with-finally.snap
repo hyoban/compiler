@@ -1,0 +1,45 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/jsx-in-catch-with-finally.js
+---
+import { c as _c } from "react/compiler-runtime";
+// @validateNoJSXInTryStatements
+import { identity } from "shared-runtime";
+function Component(t0) {
+	const $ = _c(2);
+	const { value } = t0;
+	let element;
+	let t1 = 0;
+	let t2;
+	try {
+		try {
+			identity(value).missing.property;
+		} catch {
+			let t4;
+			if ($[0] !== value) {
+				t4 = <div>{value}</div>;
+				$[0] = value;
+				$[1] = t4;
+			} else {
+				t4 = $[1];
+			}
+			element = t4;
+		}
+	} catch (t3) {
+		t2 = t3;
+		t1 = 1;
+	}
+	if (t1 === 1) {
+		throw t2;
+	}
+	return true ? element : null;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{ value: "a" }],
+	sequentialRenders: [
+		{ value: "a" },
+		{ value: "a" },
+		{ value: "b" }
+	]
+};

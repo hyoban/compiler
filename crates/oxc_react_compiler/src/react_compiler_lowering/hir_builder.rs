@@ -95,6 +95,27 @@ enum Scope<'a> {
     Loop { label: Option<Ident<'a>>, continue_block: BlockId, break_block: BlockId },
     Label { label: Ident<'a>, break_block: BlockId },
     Switch { label: Option<Ident<'a>>, break_block: BlockId },
+    Finally(FinallyScope),
+}
+
+/// The `try` and `catch` blocks of a `try` statement with a `finally` clause.
+///
+/// Control flow that leaves these blocks early must run the finalizer first. It stores how it
+/// left in `completion`, along with the value it carries, and jumps to the finalizer. The code
+/// after the finalizer then resumes it.
+#[derive(Clone)]
+pub struct FinallyScope {
+    /// Catches the exceptions that leave the `try` statement.
+    pub handler: BlockId,
+    pub finalizer: BlockId,
+    /// How control left: see the `COMPLETION_*` constants in `build_hir.rs`.
+    pub completion: Place,
+    pub thrown_value: Place,
+    pub return_value: Place,
+    /// The first `return` statement, if there is any.
+    pub return_span: Option<Option<Span>>,
+    /// The targets of the `break` and `continue` statements that leave the `try` statement.
+    pub jumps: SmallVec<[(BlockId, GotoVariant); 2]>,
 }
 
 impl Scope<'_> {
@@ -103,6 +124,7 @@ impl Scope<'_> {
             Scope::Loop { label, .. } => label.as_deref(),
             Scope::Label { label, .. } => Some(label.as_str()),
             Scope::Switch { label, .. } => label.as_deref(),
+            Scope::Finally(_) => None,
         }
     }
 
@@ -111,6 +133,7 @@ impl Scope<'_> {
             Scope::Loop { break_block, .. } => *break_block,
             Scope::Label { break_block, .. } => *break_block,
             Scope::Switch { break_block, .. } => *break_block,
+            Scope::Finally(scope) => scope.finalizer,
         }
     }
 }
@@ -493,6 +516,57 @@ impl<'a, 'b> HirBuilder<'a, 'b> {
             }
         }
         Ok(value)
+    }
+
+    /// Push a Finally scope, run the closure with its exception handler active, then return the
+    /// scope with the control flow that the closure recorded.
+    pub fn finally_scope(
+        &mut self,
+        scope: FinallyScope,
+        f: impl FnOnce(&mut Self) -> Result<(), OxcDiagnostic>,
+    ) -> Result<FinallyScope, OxcDiagnostic> {
+        let handler = scope.handler;
+        self.scopes.push(Scope::Finally(scope));
+        self.try_enter_try_catch(handler, f)?;
+        match self.scopes.pop() {
+            Some(Scope::Finally(scope)) if scope.handler == handler => Ok(scope),
+            _ => unreachable!("Mismatched finally scope"),
+        }
+    }
+
+    /// Return the innermost Finally scope, which a `return` has to run first.
+    pub fn finally_scope_for_return(&mut self) -> Option<&mut FinallyScope> {
+        self.scopes.iter_mut().rev().find_map(|scope| match scope {
+            Scope::Finally(scope) => Some(scope),
+            _ => None,
+        })
+    }
+
+    /// Return the innermost Finally scope if it, and not a `catch` clause, handles exceptions.
+    pub fn finally_scope_for_throw(&mut self) -> Option<&mut FinallyScope> {
+        let handler = self.resolve_throw_handler()?;
+        self.finally_scope_for_return().filter(|scope| scope.handler == handler)
+    }
+
+    /// Return the innermost Finally scope that a jump to `target` leaves.
+    pub fn finally_scope_for_jump(&mut self, target: BlockId) -> Option<&mut FinallyScope> {
+        for scope in self.scopes.iter_mut().rev() {
+            match scope {
+                Scope::Finally(scope) => return Some(scope),
+                Scope::Loop { continue_block, break_block, .. }
+                    if *continue_block == target || *break_block == target =>
+                {
+                    return None;
+                }
+                Scope::Label { break_block, .. } | Scope::Switch { break_block, .. }
+                    if *break_block == target =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Look up the break target for the given label (or the innermost

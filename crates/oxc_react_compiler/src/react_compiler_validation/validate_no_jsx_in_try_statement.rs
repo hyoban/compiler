@@ -67,7 +67,9 @@ pub fn validate_no_jsx_in_try_statement<'a>(
                 }
             }
 
-            if let Terminal::Try { handler, .. } = &block.terminal {
+            // A `try` statement with both `catch` and `finally` becomes two nested statements, and
+            // the outer one has no `handler_span`. Its own `catch` clause may construct JSX.
+            if let Terminal::Try { handler, handler_span: Some(_), .. } = &block.terminal {
                 active_try_blocks.push(*handler);
             }
         }

@@ -1094,42 +1094,6 @@ where
 }
 
 #[cold]
-pub fn todo_build_hir_lower_statement_handle_try_statement_without_catch_clause(
-    try_span: Option<Span>,
-    finally_span: Option<Span>,
-) -> OxcDiagnostic {
-    let mut diagnostic = diagnostic(
-        ErrorCategory::Todo,
-        "`try`/`finally` without `catch` is not supported by React Compiler",
-    )
-    .with_help(
-        "React Compiler cannot analyze this control flow. Refactor the cleanup to avoid `finally`, or suppress this warning if this function should remain uncompiled",
-    )
-    .with_labels(try_span.map(|span| span.primary_label("Unsupported `try` starts here")));
-    diagnostic.labels.extend(
-        finally_span
-            .filter(|finally_span| Some(*finally_span) != try_span)
-            .map(|span| span.label("This `finally` clause requires unsupported control flow")),
-    );
-    diagnostic
-}
-
-#[cold]
-pub fn todo_build_hir_lower_statement_handle_try_statement_finalizer_finally_clause<L, T>(
-    labels: T,
-) -> OxcDiagnostic
-where
-    L: Into<oxc_diagnostics::LabeledSpan>,
-    T: IntoIterator<Item = L>,
-{
-    diagnostic(
-        ErrorCategory::Todo,
-        "(BuildHIR::lowerStatement) Handle TryStatement with a finalizer ('finally') clause",
-    )
-    .with_labels(labels)
-}
-
-#[cold]
 pub fn todo_support_non_trivial_inits<L, T>(labels: T) -> OxcDiagnostic
 where
     L: Into<oxc_diagnostics::LabeledSpan>,

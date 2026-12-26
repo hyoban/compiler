@@ -1,0 +1,111 @@
+---
+source: crates/oxc_react_compiler/tests/snapshot.rs
+input_file: crates/oxc_react_compiler/fixtures/try-finally-async-event-handler.js
+---
+import { c as _c } from "react/compiler-runtime";
+import { useEffect, useState } from "react";
+async function load(value) {
+	await null;
+	if (value === "bad") {
+		throw new Error("failed");
+	}
+	return value + " loaded";
+}
+function Component(t0) {
+	const $ = _c(11);
+	const { value } = t0;
+	const [pending, setPending] = useState(true);
+	const [result, setResult] = useState(null);
+	const [runs, setRuns] = useState(0);
+	let t1;
+	if ($[0] !== value) {
+		t1 = _temp2(setPending, value, setResult, setRuns);
+		$[0] = value;
+		$[1] = t1;
+	} else {
+		t1 = $[1];
+	}
+	const submit = t1;
+	let t2;
+	if ($[2] !== submit) {
+		t2 = _temp3(submit);
+		$[2] = submit;
+		$[3] = t2;
+	} else {
+		t2 = $[3];
+	}
+	let t3;
+	if ($[4] !== value) {
+		t3 = [value];
+		$[4] = value;
+		$[5] = t3;
+	} else {
+		t3 = $[5];
+	}
+	useEffect(t2, t3);
+	let t4;
+	if ($[6] !== pending || $[7] !== result || $[8] !== runs || $[9] !== submit) {
+		t4 = <button disabled={pending} onClick={submit}>{result} {runs}</button>;
+		$[6] = pending;
+		$[7] = result;
+		$[8] = runs;
+		$[9] = submit;
+		$[10] = t4;
+	} else {
+		t4 = $[10];
+	}
+	return t4;
+}
+function _temp3(submit) {
+	return () => {
+		submit();
+	};
+}
+function _temp2(setPending, value, setResult, setRuns) {
+	return async () => {
+		setPending(true);
+		let t2 = 0;
+		let t3;
+		let t4;
+		bb2: {
+			try {
+				try {
+					if (value === "skip") {
+						setResult("skipped");
+						t4 = undefined;
+						t2 = 2;
+						break bb2;
+					}
+					setResult(await load(value));
+				} catch (t6) {
+					const error = t6;
+					setResult(error.message);
+				}
+			} catch (t5) {
+				t3 = t5;
+				t2 = 1;
+			}
+		}
+		setPending(false);
+		setRuns(_temp);
+		if (t2 === 1) {
+			throw t3;
+		}
+		if (t2 === 2) {
+			return t4;
+		}
+	};
+}
+function _temp(count) {
+	return count + 1;
+}
+export const FIXTURE_ENTRYPOINT = {
+	fn: Component,
+	params: [{ value: "good" }],
+	sequentialRenders: [
+		{ value: "good" },
+		{ value: "bad" },
+		{ value: "skip" },
+		{ value: "good" }
+	]
+};

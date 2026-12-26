@@ -1,8 +1,7 @@
 // @validateExhaustiveEffectDependencies:"all" @validateNoVoidUseMemo @outputMode:"lint" @panicThreshold:"none"
 import {useCallback, useEffect, useMemo, useState} from 'react';
 
-// A `finally` clause is not compiled, but lint rules still see the values that
-// the `try` and `finally` blocks use. Only `MissingFinallyDependency` is invalid.
+// Lint rules see the values that the `try` and `finally` blocks use. Only `MissingFinallyDependency` is invalid.
 function TryBody() {
   const [foo] = useState('bar');
   useEffect(() => {

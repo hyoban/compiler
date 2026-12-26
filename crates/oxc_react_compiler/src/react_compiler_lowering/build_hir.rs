@@ -1,4 +1,5 @@
 use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 
 use oxc_allocator::{Allocator, ArenaVec, CloneIn};
 use oxc_ast::{ast as oxc, ast::BinaryOperator};
@@ -18,7 +19,7 @@ use crate::{
     react_compiler_lowering::{
         FunctionNode,
         find_context_identifiers::build_lowering_indices,
-        hir_builder::{HirBuilder, LowerSharedState, is_always_reserved_word},
+        hir_builder::{FinallyScope, HirBuilder, LowerSharedState, is_always_reserved_word},
         identifier_loc_index::IdentifierLocIndex,
     },
     react_compiler_utils::{FxIndexMap, FxIndexSet},
@@ -159,20 +160,6 @@ fn collect_binding_names_from_pattern(
 ///
 /// Implements the TS BlockStatement hoisting pass: identifies forward references to
 /// block-scoped bindings and emits DeclareContext instructions to hoist them.
-/// Lower the `finally` block of a `try` statement after the rest of it. The
-/// `finally` clause is not supported, so the function is not compiled, but lint
-/// rules still need to see the values the block uses.
-fn lower_finally_block<'a>(
-    builder: &mut HirBuilder<'a, '_>,
-    try_stmt: &oxc::TryStatement<'a>,
-    parent_scope: Option<ScopeId>,
-) -> Result<(), OxcDiagnostic> {
-    if let Some(finalizer) = &try_stmt.finalizer {
-        lower_block_statement(builder, &finalizer.body, finalizer.scope_id.get(), parent_scope)?;
-    }
-    Ok(())
-}
-
 fn lower_block_statement<'a>(
     builder: &mut HirBuilder<'a, '_>,
     statements: &[oxc::Statement<'a>],
@@ -5961,6 +5948,526 @@ fn source_block_span(stmt: &oxc::Statement<'_>) -> Option<Span> {
     }
 }
 
+/// The values of `FinallyScope::completion`. Each jump in `FinallyScope::jumps` has its own value,
+/// starting at `COMPLETION_JUMP`.
+const COMPLETION_NORMAL: usize = 0;
+const COMPLETION_THROW: usize = 1;
+const COMPLETION_RETURN: usize = 2;
+const COMPLETION_JUMP: usize = 3;
+
+/// Lower a `return` of `value`. It runs the enclosing `finally` clauses first.
+fn lower_return<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    value: Place,
+    span: Option<Span>,
+) -> Result<(), OxcDiagnostic> {
+    if let Some(scope) = builder.finally_scope_for_return() {
+        scope.return_span.get_or_insert(span);
+        let (scope, return_value) = (scope.clone(), scope.return_value);
+        return lower_abrupt_completion(
+            builder,
+            &scope,
+            COMPLETION_RETURN,
+            Some((return_value, value)),
+            span,
+        );
+    }
+    let fallthrough = builder.reserve(BlockKind::Block);
+    builder.terminate_with_continuation(
+        Terminal::Return {
+            value,
+            return_variant: ReturnVariant::Explicit,
+            id: EvaluationOrder::UNSET,
+            span,
+            effects: None,
+        },
+        fallthrough,
+    );
+    Ok(())
+}
+
+/// Lower a `throw` of `value`. It runs the enclosing `finally` clauses first.
+fn lower_throw<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    value: Place,
+    span: Option<Span>,
+) -> Result<(), OxcDiagnostic> {
+    if let Some(scope) = builder.finally_scope_for_throw() {
+        let (scope, thrown_value) = (scope.clone(), scope.thrown_value);
+        return lower_abrupt_completion(
+            builder,
+            &scope,
+            COMPLETION_THROW,
+            Some((thrown_value, value)),
+            span,
+        );
+    }
+    if builder.resolve_throw_handler().is_some() {
+        builder.record_error(
+            diagnostics::todo_build_hir_lower_statement_support_throw_statement_inside_try_catch(
+                span,
+            ),
+        )?;
+    }
+    let fallthrough = builder.reserve(BlockKind::Block);
+    builder.terminate_with_continuation(
+        Terminal::Throw { value, id: EvaluationOrder::UNSET, span },
+        fallthrough,
+    );
+    Ok(())
+}
+
+/// Lower a `break` or `continue` to `target`. It runs the `finally` clauses it leaves first.
+fn lower_jump<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    target: BlockId,
+    variant: GotoVariant,
+    span: Option<Span>,
+) -> Result<(), OxcDiagnostic> {
+    if let Some(scope) = builder.finally_scope_for_jump(target) {
+        let jump = (target, variant);
+        let index = scope.jumps.iter().position(|other| *other == jump).unwrap_or_else(|| {
+            scope.jumps.push(jump);
+            scope.jumps.len() - 1
+        });
+        let scope = scope.clone();
+        return lower_abrupt_completion(builder, &scope, COMPLETION_JUMP + index, None, span);
+    }
+    let fallthrough = builder.reserve(BlockKind::Block);
+    builder.terminate_with_continuation(
+        Terminal::Goto { block: target, variant, id: EvaluationOrder::UNSET, span },
+        fallthrough,
+    );
+    Ok(())
+}
+
+/// Record how control leaves the `try` statement of `scope`, then jump to its finalizer.
+fn lower_abrupt_completion<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    scope: &FinallyScope,
+    completion: usize,
+    carried: Option<(Place, Place)>,
+    span: Option<Span>,
+) -> Result<(), OxcDiagnostic> {
+    if let Some((place, value)) = carried {
+        store_temporary(builder, InstructionKind::Reassign, place, value, span)?;
+    }
+    let completion = lower_completion(builder, completion, span)?;
+    store_temporary(builder, InstructionKind::Reassign, scope.completion, completion, span)?;
+    let fallthrough = builder.reserve(BlockKind::Block);
+    builder.terminate_with_continuation(
+        Terminal::Goto {
+            block: scope.finalizer,
+            variant: GotoVariant::Break,
+            id: EvaluationOrder::UNSET,
+            span,
+        },
+        fallthrough,
+    );
+    Ok(())
+}
+
+fn lower_completion<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    completion: usize,
+    span: Option<Span>,
+) -> Result<Place, OxcDiagnostic> {
+    lower_value_to_temporary(
+        builder,
+        InstructionValue::Primitive {
+            value: PrimitiveValue::Number(FloatValue::new(completion as f64)),
+            span,
+        },
+    )
+}
+
+fn store_temporary<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    kind: InstructionKind,
+    place: Place,
+    value: Place,
+    span: Option<Span>,
+) -> Result<Place, OxcDiagnostic> {
+    lower_value_to_temporary(
+        builder,
+        InstructionValue::StoreLocal { lvalue: LValue { kind, place }, value, span },
+    )
+}
+
+/// Run `resume` if control left the `try` statement of `scope` with `completion`.
+fn lower_resumed_completion<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    scope: &FinallyScope,
+    completion: usize,
+    span: Option<Span>,
+    resume: impl FnOnce(&mut HirBuilder<'a, '_>) -> Result<(), OxcDiagnostic>,
+) -> Result<(), OxcDiagnostic> {
+    let continuation_block = builder.reserve(BlockKind::Block);
+    let continuation_id = continuation_block.id;
+    let consequent = builder.try_enter(BlockKind::Block, |builder, _block_id| {
+        resume(builder)?;
+        // `resume` never completes normally, so this terminates an unreachable block.
+        Ok(Terminal::Goto {
+            block: continuation_id,
+            variant: GotoVariant::Break,
+            id: EvaluationOrder::UNSET,
+            span,
+        })
+    })?;
+    let left = lower_value_to_temporary(
+        builder,
+        InstructionValue::LoadLocal { place: scope.completion, span },
+    )?;
+    let right = lower_completion(builder, completion, span)?;
+    let test = lower_value_to_temporary(
+        builder,
+        InstructionValue::BinaryExpression {
+            left,
+            operator: BinaryOperator::StrictEquality,
+            right,
+            span,
+        },
+    )?;
+    builder.terminate_with_continuation(
+        Terminal::If {
+            test,
+            consequent,
+            consequent_span: span,
+            alternate: continuation_id,
+            alternate_span: None,
+            fallthrough: continuation_id,
+            id: EvaluationOrder::UNSET,
+            span,
+        },
+        continuation_block,
+    );
+    Ok(())
+}
+
+/// Lower a `try` statement with a `finally` clause.
+///
+/// The finalizer runs once for each way control can leave the `try` and `catch` blocks, so this
+/// records the way in variables and resumes it after the finalizer:
+///
+/// ```js
+/// let completion = 0, thrownValue, returnValue;
+/// finalizer: {
+///   try {
+///     // The `try` statement without its `finally` clause. For example, `return x` becomes
+///     // `returnValue = x; completion = 2; break finalizer;`
+///   } catch (error) {
+///     thrownValue = error;
+///     completion = 1;
+///   }
+/// }
+/// // The body of the `finally` clause, which can replace the completion with its own.
+/// if (completion === 1) throw thrownValue;
+/// if (completion === 2) return returnValue;
+/// ```
+///
+/// Unlike the TS implementation, compile `finally` clauses instead of reporting a Todo.
+fn lower_try_finally<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    try_stmt: &oxc::TryStatement<'a>,
+    finalizer: &oxc::BlockStatement<'a>,
+    parent_scope: Option<ScopeId>,
+) -> Result<(), OxcDiagnostic> {
+    let span = Some(try_stmt.span);
+    let finalizer_span = Some(finalizer.span);
+
+    let [completion, thrown_value, return_value] = [(); 3].map(|()| {
+        let place = build_temporary_place(builder, span);
+        promote_temporary(builder, place.identifier);
+        place
+    });
+    let normal = lower_completion(builder, COMPLETION_NORMAL, span)?;
+    store_temporary(builder, InstructionKind::Let, completion, normal, span)?;
+    for place in [thrown_value, return_value] {
+        lower_value_to_temporary(
+            builder,
+            InstructionValue::DeclareLocal {
+                lvalue: LValue { kind: InstructionKind::Let, place },
+                span,
+            },
+        )?;
+    }
+
+    let finalizer_block = builder.reserve(BlockKind::Block);
+    let finalizer_id = finalizer_block.id;
+    let goto_finalizer = Terminal::Goto {
+        block: finalizer_id,
+        variant: GotoVariant::Break,
+        id: EvaluationOrder::UNSET,
+        span: finalizer_span,
+    };
+
+    let mut scope = None;
+    // Jumps to the finalizer break out of a label instead of the `try` statement, because later
+    // passes remove a `try` statement that cannot throw.
+    let label_block = builder.try_enter(BlockKind::Block, |builder, _block_id| {
+        let continuation_block = builder.reserve(BlockKind::Block);
+        let continuation_id = continuation_block.id;
+
+        let error = build_temporary_place(builder, finalizer_span);
+        promote_temporary(builder, error.identifier);
+        lower_value_to_temporary(
+            builder,
+            InstructionValue::DeclareLocal {
+                lvalue: LValue { kind: InstructionKind::Catch, place: error },
+                span: finalizer_span,
+            },
+        )?;
+        let handler = builder.try_enter(BlockKind::Catch, |builder, _block_id| {
+            let error = lower_value_to_temporary(
+                builder,
+                InstructionValue::LoadLocal { place: error, span: finalizer_span },
+            )?;
+            store_temporary(
+                builder,
+                InstructionKind::Reassign,
+                thrown_value,
+                error,
+                finalizer_span,
+            )?;
+            let thrown = lower_completion(builder, COMPLETION_THROW, finalizer_span)?;
+            store_temporary(
+                builder,
+                InstructionKind::Reassign,
+                completion,
+                thrown,
+                finalizer_span,
+            )?;
+            Ok(Terminal::Goto {
+                block: continuation_id,
+                variant: GotoVariant::Break,
+                id: EvaluationOrder::UNSET,
+                span: finalizer_span,
+            })
+        })?;
+
+        let block_span = Some(try_stmt.block.span);
+        let block = builder.try_enter(BlockKind::Block, |builder, _block_id| {
+            scope = Some(builder.finally_scope(
+                FinallyScope {
+                    handler,
+                    finalizer: finalizer_id,
+                    completion,
+                    thrown_value,
+                    return_value,
+                    return_span: None,
+                    jumps: SmallVec::new(),
+                },
+                |builder| match &try_stmt.handler {
+                    Some(handler_clause) => {
+                        lower_try_catch(builder, try_stmt, handler_clause, parent_scope)
+                    }
+                    None => lower_block_statement(
+                        builder,
+                        &try_stmt.block.body,
+                        try_stmt.block.scope_id.get(),
+                        parent_scope,
+                    ),
+                },
+            )?);
+            Ok(Terminal::Goto {
+                block: continuation_id,
+                variant: GotoVariant::Try,
+                id: EvaluationOrder::UNSET,
+                span: block_span,
+            })
+        })?;
+
+        builder.terminate_with_continuation(
+            Terminal::Try {
+                block,
+                block_span,
+                handler_binding: Some(error),
+                handler,
+                // Only the statement's own `catch` clause has a location, so that
+                // `validate_no_jsx_in_try_statement` can tell the two apart.
+                handler_span: if try_stmt.handler.is_some() { None } else { finalizer_span },
+                fallthrough: continuation_id,
+                id: EvaluationOrder::UNSET,
+                span,
+            },
+            continuation_block,
+        );
+        Ok(goto_finalizer)
+    })?;
+    builder.terminate_with_continuation(
+        Terminal::Label {
+            block: label_block,
+            block_span: span,
+            fallthrough: finalizer_id,
+            id: EvaluationOrder::UNSET,
+            span,
+        },
+        finalizer_block,
+    );
+
+    lower_block_statement(builder, &finalizer.body, finalizer.scope_id.get(), parent_scope)?;
+
+    let scope = scope.expect("the `try` block was lowered above");
+    lower_resumed_completion(builder, &scope, COMPLETION_THROW, finalizer_span, |builder| {
+        let value = lower_value_to_temporary(
+            builder,
+            InstructionValue::LoadLocal { place: thrown_value, span: finalizer_span },
+        )?;
+        lower_throw(builder, value, finalizer_span)
+    })?;
+    if let Some(return_span) = scope.return_span {
+        lower_resumed_completion(builder, &scope, COMPLETION_RETURN, finalizer_span, |builder| {
+            let value = lower_value_to_temporary(
+                builder,
+                InstructionValue::LoadLocal { place: return_value, span: return_span },
+            )?;
+            lower_return(builder, value, return_span)
+        })?;
+    }
+    for (index, &(target, variant)) in scope.jumps.iter().enumerate() {
+        lower_resumed_completion(
+            builder,
+            &scope,
+            COMPLETION_JUMP + index,
+            finalizer_span,
+            |builder| lower_jump(builder, target, variant, finalizer_span),
+        )?;
+    }
+    Ok(())
+}
+
+/// Lower the `try` and `catch` blocks of a `try` statement.
+fn lower_try_catch<'a>(
+    builder: &mut HirBuilder<'a, '_>,
+    try_stmt: &oxc::TryStatement<'a>,
+    handler_clause: &oxc::CatchClause<'a>,
+    parent_scope: Option<ScopeId>,
+) -> Result<(), OxcDiagnostic> {
+    let span = Some(try_stmt.span);
+    let continuation_block = builder.reserve(BlockKind::Block);
+    let continuation_id = continuation_block.id;
+
+    // Set up handler binding if catch has a param
+    let handler_binding_info: Option<(Place, &oxc::BindingPattern)> = if let Some(param) =
+        &handler_clause.param
+    {
+        // Check for destructuring in catch clause params.
+        // Match TS behavior: Babel doesn't register destructured catch bindings
+        // in its scope, so resolveIdentifier fails and records an invariant error.
+        let is_destructuring = matches!(
+            &param.pattern,
+            oxc::BindingPattern::ObjectPattern(_) | oxc::BindingPattern::ArrayPattern(_)
+        );
+        if is_destructuring {
+            let mut id_spans = Vec::new();
+            collect_catch_pattern_identifier_spans(&param.pattern, &mut id_spans);
+            for id_span in id_spans {
+                builder.record_error(
+                    diagnostics::invariant_build_hir_lower_assignment_could_not_find_binding_declaration(id_span),
+                )?;
+            }
+            None
+        } else {
+            let param_span = Some(param.pattern.span());
+            let id = builder.make_temporary(param_span);
+            promote_temporary(builder, id);
+            let place = Place {
+                identifier: id,
+                effect: Effect::Unknown,
+                reactive: false,
+                span: param_span,
+            };
+            // Emit DeclareLocal for the catch binding
+            lower_value_to_temporary(
+                builder,
+                InstructionValue::DeclareLocal {
+                    lvalue: LValue { kind: InstructionKind::Catch, place },
+                    span: param_span,
+                },
+            )?;
+            Some((place, &param.pattern))
+        }
+    } else {
+        None
+    };
+
+    // Create the handler (catch) block
+    let handler_binding_for_block = handler_binding_info;
+    let handler_span = handler_clause.span;
+    // Use the catch param's span for the assignment, matching TS: handlerBinding.path.node.span
+    let handler_param_span = handler_clause.param.as_ref().map(|p| p.pattern.span());
+    let handler_block = builder.try_enter(BlockKind::Catch, |builder, _block_id| {
+        if let Some((ref place, pattern)) = handler_binding_for_block {
+            // Unlike the TS implementation, reserve `Catch` for the handler temporary.
+            // Codegen skips `Catch` stores, leaving captured, reassigned bindings undeclared.
+            lower_binding_assignment(
+                builder,
+                handler_param_span.unwrap_or(handler_span),
+                InstructionKind::Let,
+                pattern,
+                *place,
+                AssignmentStyle::Assignment,
+            )?;
+        }
+        // Lower the catch body using lower_block_statement to get hoisting support.
+        // Use the catch clause's scope (which contains the catch param binding).
+        // Fall back to the body block's own scope if the catch clause scope is missing.
+        let catch_scope =
+            handler_clause.scope_id.get().or_else(|| handler_clause.body.scope_id.get());
+        if let Some(scope_id) = catch_scope {
+            lower_block_statement_with_scope(builder, &handler_clause.body.body, scope_id)?;
+        } else {
+            lower_block_statement(
+                builder,
+                &handler_clause.body.body,
+                handler_clause.body.scope_id.get(),
+                parent_scope,
+            )?;
+        }
+        Ok(Terminal::Goto {
+            block: continuation_id,
+            variant: GotoVariant::Break,
+            id: EvaluationOrder::UNSET,
+            span: Some(handler_span),
+        })
+    })?;
+
+    // Create the try block
+    let try_body_span = Some(try_stmt.block.span);
+    let try_block = builder.try_enter(BlockKind::Block, |builder, _block_id| {
+        builder.try_enter_try_catch(handler_block, |builder| {
+            lower_block_statement(
+                builder,
+                &try_stmt.block.body,
+                try_stmt.block.scope_id.get(),
+                parent_scope,
+            )?;
+            Ok(())
+        })?;
+        Ok(Terminal::Goto {
+            block: continuation_id,
+            variant: GotoVariant::Try,
+            id: EvaluationOrder::UNSET,
+            span: try_body_span,
+        })
+    })?;
+
+    builder.terminate_with_continuation(
+        Terminal::Try {
+            block: try_block,
+            block_span: try_body_span,
+            handler_binding: handler_binding_info.map(|(place, _)| place),
+            handler: handler_block,
+            handler_span: Some(handler_clause.body.span),
+            fallthrough: continuation_id,
+            id: EvaluationOrder::UNSET,
+            span,
+        },
+        continuation_block,
+    );
+    Ok(())
+}
+
 fn lower_statement<'a>(
     builder: &mut HirBuilder<'a, '_>,
     stmt: &oxc::Statement<'a>,
@@ -5986,31 +6493,12 @@ fn lower_statement<'a>(
                     InstructionValue::Primitive { value: PrimitiveValue::Undefined, span: None },
                 )?
             };
-            let fallthrough = builder.reserve(BlockKind::Block);
-            builder.terminate_with_continuation(
-                Terminal::Return {
-                    value,
-                    return_variant: ReturnVariant::Explicit,
-                    id: EvaluationOrder::UNSET,
-                    span,
-                    effects: None,
-                },
-                fallthrough,
-            );
+            lower_return(builder, value, span)?;
         }
         oxc::Statement::ThrowStatement(throw) => {
             let span = Some(throw.span);
             let value = lower_expression_to_temporary(builder, &throw.argument)?;
-            if builder.resolve_throw_handler().is_some() {
-                builder.record_error(
-                    diagnostics::todo_build_hir_lower_statement_support_throw_statement_inside_try_catch(span),
-                )?;
-            }
-            let fallthrough = builder.reserve(BlockKind::Block);
-            builder.terminate_with_continuation(
-                Terminal::Throw { value, id: EvaluationOrder::UNSET, span },
-                fallthrough,
-            );
+            lower_throw(builder, value, span)?;
         }
         oxc::Statement::BlockStatement(block) => {
             lower_block_statement(builder, &block.body, block.scope_id.get(), parent_scope)?;
@@ -6516,198 +7004,27 @@ fn lower_statement<'a>(
                 continuation_block,
             );
         }
-        oxc::Statement::TryStatement(try_stmt) => {
-            let span = Some(try_stmt.span);
-            let try_keyword_span = Some(Span::new(
-                try_stmt.span.start,
-                try_stmt.span.start.saturating_add(3).min(try_stmt.span.end),
-            ));
-            let finally_keyword_span = try_stmt
-                .finalizer
-                .as_ref()
-                .map(|finalizer| Span::new(try_stmt.block.span.end, finalizer.span.start));
-            let continuation_block = builder.reserve(BlockKind::Block);
-            let continuation_id = continuation_block.id;
-
-            let handler_clause = match &try_stmt.handler {
-                Some(h) => h,
-                None => {
-                    builder.record_error(
-                        diagnostics::todo_build_hir_lower_statement_handle_try_statement_without_catch_clause(
-                            try_keyword_span,
-                            finally_keyword_span,
-                        ),
-                    )?;
-                    // The function is not compiled, but lint rules still analyze it, so
-                    // lower both blocks for them to see the values they use.
-                    lower_block_statement(
-                        builder,
-                        &try_stmt.block.body,
-                        try_stmt.block.scope_id.get(),
-                        parent_scope,
-                    )?;
-                    lower_finally_block(builder, try_stmt, parent_scope)?;
-                    return Ok(());
-                }
-            };
-
-            if let Some(finalizer) = &try_stmt.finalizer {
-                let finalizer_clause_span =
-                    Some(Span::new(handler_clause.span.end, finalizer.span.start));
-                builder.record_error(
-                    diagnostics::todo_build_hir_lower_statement_handle_try_statement_finalizer_finally_clause(finalizer_clause_span),
-                )?;
+        oxc::Statement::TryStatement(try_stmt) => match (&try_stmt.handler, &try_stmt.finalizer) {
+            (_, Some(finalizer)) => {
+                lower_try_finally(builder, try_stmt, finalizer, parent_scope)?;
             }
-
-            // Set up handler binding if catch has a param
-            let handler_binding_info: Option<(Place, &oxc::BindingPattern)> = if let Some(param) =
-                &handler_clause.param
-            {
-                // Check for destructuring in catch clause params.
-                // Match TS behavior: Babel doesn't register destructured catch bindings
-                // in its scope, so resolveIdentifier fails and records an invariant error.
-                let is_destructuring = matches!(
-                    &param.pattern,
-                    oxc::BindingPattern::ObjectPattern(_) | oxc::BindingPattern::ArrayPattern(_)
-                );
-                if is_destructuring {
-                    let mut id_spans = Vec::new();
-                    collect_catch_pattern_identifier_spans(&param.pattern, &mut id_spans);
-                    for id_span in id_spans {
-                        builder.record_error(
-                            diagnostics::invariant_build_hir_lower_assignment_could_not_find_binding_declaration(id_span),
-                        )?;
-                    }
-                    None
-                } else {
-                    let param_span = Some(param.pattern.span());
-                    let id = builder.make_temporary(param_span);
-                    promote_temporary(builder, id);
-                    let place = Place {
-                        identifier: id,
-                        effect: Effect::Unknown,
-                        reactive: false,
-                        span: param_span,
-                    };
-                    // Emit DeclareLocal for the catch binding
-                    lower_value_to_temporary(
-                        builder,
-                        InstructionValue::DeclareLocal {
-                            lvalue: LValue { kind: InstructionKind::Catch, place },
-                            span: param_span,
-                        },
-                    )?;
-                    Some((place, &param.pattern))
-                }
-            } else {
-                None
-            };
-
-            // Create the handler (catch) block
-            let handler_binding_for_block = handler_binding_info;
-            let handler_span = handler_clause.span;
-            // Use the catch param's span for the assignment, matching TS: handlerBinding.path.node.span
-            let handler_param_span = handler_clause.param.as_ref().map(|p| p.pattern.span());
-            let handler_block = builder.try_enter(BlockKind::Catch, |builder, _block_id| {
-                if let Some((ref place, pattern)) = handler_binding_for_block {
-                    // Unlike the TS implementation, reserve `Catch` for the handler temporary.
-                    // Codegen skips `Catch` stores, leaving captured, reassigned bindings undeclared.
-                    lower_binding_assignment(
-                        builder,
-                        handler_param_span.unwrap_or(handler_span),
-                        InstructionKind::Let,
-                        pattern,
-                        *place,
-                        AssignmentStyle::Assignment,
-                    )?;
-                }
-                // Lower the catch body using lower_block_statement to get hoisting support.
-                // Use the catch clause's scope (which contains the catch param binding).
-                // Fall back to the body block's own scope if the catch clause scope is missing.
-                let catch_scope =
-                    handler_clause.scope_id.get().or_else(|| handler_clause.body.scope_id.get());
-                if let Some(scope_id) = catch_scope {
-                    lower_block_statement_with_scope(builder, &handler_clause.body.body, scope_id)?;
-                } else {
-                    lower_block_statement(
-                        builder,
-                        &handler_clause.body.body,
-                        handler_clause.body.scope_id.get(),
-                        parent_scope,
-                    )?;
-                }
-                Ok(Terminal::Goto {
-                    block: continuation_id,
-                    variant: GotoVariant::Break,
-                    id: EvaluationOrder::UNSET,
-                    span: Some(handler_span),
-                })
-            })?;
-
-            // Create the try block
-            let try_body_span = Some(try_stmt.block.span);
-            let try_block = builder.try_enter(BlockKind::Block, |builder, _block_id| {
-                builder.try_enter_try_catch(handler_block, |builder| {
-                    lower_block_statement(
-                        builder,
-                        &try_stmt.block.body,
-                        try_stmt.block.scope_id.get(),
-                        parent_scope,
-                    )?;
-                    Ok(())
-                })?;
-                Ok(Terminal::Goto {
-                    block: continuation_id,
-                    variant: GotoVariant::Try,
-                    id: EvaluationOrder::UNSET,
-                    span: try_body_span,
-                })
-            })?;
-
-            builder.terminate_with_continuation(
-                Terminal::Try {
-                    block: try_block,
-                    block_span: try_body_span,
-                    handler_binding: handler_binding_info.map(|(place, _)| place),
-                    handler: handler_block,
-                    handler_span: Some(handler_clause.body.span),
-                    fallthrough: continuation_id,
-                    id: EvaluationOrder::UNSET,
-                    span,
-                },
-                continuation_block,
-            );
-            lower_finally_block(builder, try_stmt, parent_scope)?;
-        }
+            (Some(handler_clause), None) => {
+                lower_try_catch(builder, try_stmt, handler_clause, parent_scope)?;
+            }
+            // The parser reports `try` without `catch` or `finally`.
+            (None, None) => {}
+        },
         oxc::Statement::BreakStatement(brk) => {
             let span = Some(brk.span);
             let label_name = brk.label.as_ref().map(|l| l.name.as_str());
             let target = builder.lookup_break(label_name)?;
-            let fallthrough = builder.reserve(BlockKind::Block);
-            builder.terminate_with_continuation(
-                Terminal::Goto {
-                    block: target,
-                    variant: GotoVariant::Break,
-                    id: EvaluationOrder::UNSET,
-                    span,
-                },
-                fallthrough,
-            );
+            lower_jump(builder, target, GotoVariant::Break, span)?;
         }
         oxc::Statement::ContinueStatement(cont) => {
             let span = Some(cont.span);
             let label_name = cont.label.as_ref().map(|l| l.name.as_str());
             let target = builder.lookup_continue(label_name)?;
-            let fallthrough = builder.reserve(BlockKind::Block);
-            builder.terminate_with_continuation(
-                Terminal::Goto {
-                    block: target,
-                    variant: GotoVariant::Continue,
-                    id: EvaluationOrder::UNSET,
-                    span,
-                },
-                fallthrough,
-            );
+            lower_jump(builder, target, GotoVariant::Continue, span)?;
         }
         oxc::Statement::LabeledStatement(labeled_stmt) => {
             let label_name = labeled_stmt.label.name;
